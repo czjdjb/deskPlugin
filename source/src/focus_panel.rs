@@ -19,8 +19,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, NMHDR, TTF_SUBCLASS,
-    TTM_ADDTOOLW, TTM_DELTOOLW, TTM_GETCURRENTTOOLW, TTM_SETMAXTIPWIDTH, TTN_SHOW, TTS_ALWAYSTIP,
-    TTS_NOPREFIX, TTTOOLINFOW,
+    TTM_ADDTOOLW, TTM_DELTOOLW, TTM_GETCURRENTTOOLW, TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW,
+    TTN_SHOW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -103,7 +103,8 @@ struct PanelState {
     embedded: bool,
     visible: bool,
     tooltip_hwnd: isize,
-    tooltip_key: String,
+    tooltip_geom_key: String,
+    tooltip_raw_texts: Vec<String>,
     tooltip_texts: Vec<Vec<u16>>,
     tooltip_count: usize,
     last_render_key: String,
@@ -121,7 +122,8 @@ impl Default for PanelState {
             embedded: false,
             visible: false,
             tooltip_hwnd: 0,
-            tooltip_key: String::new(),
+            tooltip_geom_key: String::new(),
+            tooltip_raw_texts: Vec::new(),
             tooltip_texts: Vec::new(),
             tooltip_count: 0,
             last_render_key: String::new(),
@@ -139,7 +141,8 @@ static STATE: Mutex<PanelState> = Mutex::new(PanelState {
     embedded: false,
     visible: false,
     tooltip_hwnd: 0,
-    tooltip_key: String::new(),
+    tooltip_geom_key: String::new(),
+    tooltip_raw_texts: Vec::new(),
     tooltip_texts: Vec::new(),
     tooltip_count: 0,
     last_render_key: String::new(),
@@ -1487,85 +1490,125 @@ fn sync_tooltips(
         (clk_rc, sys_clock_tip),
     ];
 
-    let key = format!(
+    let geom_key = format!(
         "{width}x{height}|{}",
         regions
             .iter()
-            .map(|(r, t)| format!("{},{},{},{}:{t}", r.left, r.top, r.right, r.bottom))
+            .map(|(r, _)| format!("{},{},{},{}", r.left, r.top, r.right, r.bottom))
             .collect::<Vec<_>>()
             .join("|")
     );
 
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if state.tooltip_key == key && state.tooltip_hwnd != 0 {
-        return;
-    }
+    let need_rebuild = state.tooltip_hwnd == 0
+        || state.tooltip_geom_key != geom_key
+        || state.tooltip_count != regions.len();
 
     unsafe {
-        if state.tooltip_hwnd == 0 {
-            let controls = INITCOMMONCONTROLSEX {
-                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-                dwICC: ICC_WIN95_CLASSES,
-            };
-            let _ = InitCommonControlsEx(&controls);
-            let Ok(window) = CreateWindowExW(
-                WS_EX_TOPMOST,
-                w!("tooltips_class32"),
-                w!(""),
-                WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                owner,
-                None,
-                None,
-                None,
-            ) else {
-                return;
-            };
-            state.tooltip_hwnd = window.0 as isize;
-            SendMessageW(window, TTM_SETMAXTIPWIDTH, WPARAM(0), LPARAM(420));
-        } else {
-            for idx in 0..state.tooltip_count {
-                let del = TTTOOLINFOW {
+        if need_rebuild {
+            if state.tooltip_hwnd == 0 {
+                let controls = INITCOMMONCONTROLSEX {
+                    dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                    dwICC: ICC_WIN95_CLASSES,
+                };
+                let _ = InitCommonControlsEx(&controls);
+                let Ok(window) = CreateWindowExW(
+                    WS_EX_TOPMOST,
+                    w!("tooltips_class32"),
+                    w!(""),
+                    WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    owner,
+                    None,
+                    None,
+                    None,
+                ) else {
+                    return;
+                };
+                state.tooltip_hwnd = window.0 as isize;
+                SendMessageW(window, TTM_SETMAXTIPWIDTH, WPARAM(0), LPARAM(420));
+            } else {
+                for idx in 0..state.tooltip_count {
+                    let del = TTTOOLINFOW {
+                        cbSize: TOOL_INFO_SIZE,
+                        hwnd: owner,
+                        uId: idx + 1,
+                        ..Default::default()
+                    };
+                    SendMessageW(
+                        HWND(state.tooltip_hwnd as *mut _),
+                        TTM_DELTOOLW,
+                        WPARAM(0),
+                        LPARAM(&del as *const _ as isize),
+                    );
+                }
+            }
+
+            state.tooltip_raw_texts.clear();
+            state.tooltip_texts.clear();
+            state.tooltip_count = regions.len();
+            let tip_hwnd = HWND(state.tooltip_hwnd as *mut _);
+            for (idx, (rect, text)) in regions.into_iter().enumerate() {
+                let mut wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+                let add = TTTOOLINFOW {
                     cbSize: TOOL_INFO_SIZE,
+                    uFlags: TTF_SUBCLASS,
                     hwnd: owner,
                     uId: idx + 1,
+                    rect,
+                    lpszText: PWSTR(wide.as_mut_ptr()),
                     ..Default::default()
                 };
                 SendMessageW(
-                    HWND(state.tooltip_hwnd as *mut _),
-                    TTM_DELTOOLW,
+                    tip_hwnd,
+                    TTM_ADDTOOLW,
                     WPARAM(0),
-                    LPARAM(&del as *const _ as isize),
+                    LPARAM(&add as *const _ as isize),
                 );
+                state.tooltip_raw_texts.push(text);
+                state.tooltip_texts.push(wide);
             }
+            state.tooltip_geom_key = geom_key;
+            return;
         }
 
-        state.tooltip_texts.clear();
-        state.tooltip_count = regions.len();
+        // Geometry is unchanged: update changed texts in-place via TTM_UPDATETIPTEXTW
+        // without tearing down tools. Skip updating while the tooltip popup is actively
+        // visible so hovering never flickers or jumps while reading.
         let tip_hwnd = HWND(state.tooltip_hwnd as *mut _);
-        for (idx, (rect, text)) in regions.into_iter().enumerate() {
+        let tip_visible = IsWindowVisible(tip_hwnd).as_bool();
+        if tip_visible {
+            return;
+        }
+
+        for (idx, (_rect, text)) in regions.into_iter().enumerate() {
+            if state.tooltip_raw_texts.get(idx).map(String::as_str) == Some(text.as_str()) {
+                continue;
+            }
             let mut wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-            let add = TTTOOLINFOW {
+            let upd = TTTOOLINFOW {
                 cbSize: TOOL_INFO_SIZE,
-                uFlags: TTF_SUBCLASS,
                 hwnd: owner,
                 uId: idx + 1,
-                rect,
                 lpszText: PWSTR(wide.as_mut_ptr()),
                 ..Default::default()
             };
             SendMessageW(
                 tip_hwnd,
-                TTM_ADDTOOLW,
+                TTM_UPDATETIPTEXTW,
                 WPARAM(0),
-                LPARAM(&add as *const _ as isize),
+                LPARAM(&upd as *const _ as isize),
             );
-            state.tooltip_texts.push(wide);
+            if let Some(slot) = state.tooltip_raw_texts.get_mut(idx) {
+                *slot = text;
+            }
+            if let Some(slot) = state.tooltip_texts.get_mut(idx) {
+                *slot = wide;
+            }
         }
-        state.tooltip_key = key;
     }
 }
 
