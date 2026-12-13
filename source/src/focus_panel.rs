@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, NMHDR, TTF_SUBCLASS,
     TTM_ADDTOOLW, TTM_DELTOOLW, TTM_GETCURRENTTOOLW, TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW,
@@ -34,18 +35,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    EnumWindows, GetClientRect, GetCursorPos, GetParent, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, IsWindow, IsWindowVisible, LoadCursorW, MessageBoxW, PostMessageW,
-    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu, UpdateLayeredWindow, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, GWL_EXSTYLE, HMENU, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDYES,
-    LWA_ALPHA, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, EnumWindows, GetClientRect, GetCursorPos, GetParent, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, IsWindow, IsWindowVisible, LoadCursorW, MessageBoxW,
+    PostMessageW, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    TrackPopupMenu, UnhookWindowsHookEx, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
+    CW_USEDEFAULT, GWL_EXSTYLE, HCBT_ACTIVATE, HHOOK, HMENU, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
+    IDYES, LWA_ALPHA, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
     MF_SEPARATOR, MF_STRING, MONITORINFOF_PRIMARY, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
-    TPM_RETURNCMD, ULW_ALPHA, WINDOW_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NOTIFY, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    TPM_RETURNCMD, ULW_ALPHA, WH_CBT, WINDOW_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_NOTIFY, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 
@@ -731,6 +733,71 @@ unsafe fn show_context_menu(hwnd: HWND) {
 
 static CONFIRMING_RESET: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    static CBT_MSG_HOOK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static CBT_TARGET_WORK: std::cell::Cell<Option<RECT>> = const { std::cell::Cell::new(None) };
+}
+
+unsafe extern "system" fn center_msgbox_cbt_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let raw_hook = CBT_MSG_HOOK.with(|c| c.get());
+    let hook = HHOOK(raw_hook as *mut _);
+    if code == HCBT_ACTIVATE as i32 {
+        let dlg = HWND(wparam.0 as *mut _);
+        if let Some(work) = CBT_TARGET_WORK.with(|c| c.get()) {
+            let mut rc = RECT::default();
+            if GetWindowRect(dlg, &mut rc).is_ok() {
+                let w = rc.right - rc.left;
+                let h = rc.bottom - rc.top;
+                let x = work.left + ((work.right - work.left) - w) / 2;
+                let y = work.top + ((work.bottom - work.top) - h) / 2;
+                let _ = SetWindowPos(dlg, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+        if raw_hook != 0 {
+            let _ = UnhookWindowsHookEx(hook);
+            CBT_MSG_HOOK.with(|c| c.set(0));
+        }
+        return LRESULT(0);
+    }
+    CallNextHookEx(hook, code, wparam, lparam)
+}
+
+unsafe fn show_confirm_box_on_extended_monitor(title: &str, body: &str) -> bool {
+    let work = select_extended_monitor_work_area();
+    CBT_TARGET_WORK.with(|c| c.set(work));
+    if work.is_some() {
+        if let Ok(hook) = SetWindowsHookExW(
+            WH_CBT,
+            Some(center_msgbox_cbt_proc),
+            HINSTANCE::default(),
+            GetCurrentThreadId(),
+        ) {
+            CBT_MSG_HOOK.with(|c| c.set(hook.0 as isize));
+        }
+    }
+
+    let w_title = native_interop::wide_str(title);
+    let w_body = native_interop::wide_str(body);
+    let res = MessageBoxW(
+        HWND::default(),
+        PCWSTR::from_raw(w_body.as_ptr()),
+        PCWSTR::from_raw(w_title.as_ptr()),
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+    );
+
+    let leftover = CBT_MSG_HOOK.with(|c| c.replace(0));
+    if leftover != 0 {
+        let _ = UnhookWindowsHookEx(HHOOK(leftover as *mut _));
+    }
+    CBT_TARGET_WORK.with(|c| c.set(None));
+
+    res == IDYES
+}
+
 unsafe fn confirm_and_finish_session(hwnd: HWND) {
     if CONFIRMING_RESET.swap(true, Ordering::AcqRel) {
         return;
@@ -779,18 +846,11 @@ unsafe fn confirm_and_finish_session(hwnd: HWND) {
         )
     };
 
-    let w_title = native_interop::wide_str(&title);
-    let w_body = native_interop::wide_str(&body);
-    let res = MessageBoxW(
-        HWND::default(),
-        PCWSTR::from_raw(w_body.as_ptr()),
-        PCWSTR::from_raw(w_title.as_ptr()),
-        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
-    );
+    let confirmed = show_confirm_box_on_extended_monitor(&title, &body);
 
     CONFIRMING_RESET.store(false, Ordering::Release);
 
-    if res != IDYES {
+    if !confirmed {
         crate::diagnose::log("focus_panel reset_today cancelled by user");
         return;
     }
