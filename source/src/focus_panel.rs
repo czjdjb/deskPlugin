@@ -5,15 +5,16 @@
 use std::sync::Mutex;
 
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC,
-    DeleteObject, DrawTextW, Ellipse, FillRect, GetDC, GetMonitorInfoW, GetTextExtentPoint32W,
-    MonitorFromWindow, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
-    BITMAPINFOHEADER, BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    FF_DONTCARE, FIXED_PITCH, FW_BOLD, HBRUSH, HDC, HFONT, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, OUT_TT_PRECIS, PS_SOLID, TRANSPARENT,
+    DeleteObject, DrawTextW, Ellipse, EnumDisplayMonitors, FillRect, GetDC, GetMonitorInfoW,
+    GetTextExtentPoint32W, MonitorFromWindow, ReleaseDC, RoundRect, SelectObject, SetBkMode,
+    SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FIXED_PITCH, FW_BOLD, HBRUSH, HDC, HFONT,
+    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_TT_PRECIS, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -29,14 +30,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetClientRect, GetCursorPos, GetParent, GetWindowLongW, GetWindowRect, IsWindow,
-    IsWindowVisible, LoadCursorW, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
+    EnumWindows, GetClientRect, GetCursorPos, GetParent, GetWindowLongW, GetWindowRect,
+    GetWindowTextW, IsWindow, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongW,
     SetWindowPos, ShowWindow, TrackPopupMenu, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, GWL_EXSTYLE, HMENU, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MF_SEPARATOR, MF_STRING,
-    SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, ULW_ALPHA, WINDOW_STYLE, WM_CONTEXTMENU,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CW_USEDEFAULT, GWL_EXSTYLE, HMENU, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LWA_ALPHA,
+    MF_SEPARATOR, MF_STRING, MONITORINFOF_PRIMARY, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, ULW_ALPHA, WINDOW_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NOTIFY, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 
@@ -728,11 +731,26 @@ unsafe fn show_context_menu(hwnd: HWND) {
     }
 }
 
+const SUMMARY_TITLE_MARKER: &str = "STAGE CLEAR - 今日通关结算";
+const SUMMARY_POPUP_W: i32 = 960;
+const SUMMARY_POPUP_H: i32 = 860;
+// ~75% opaque / 25% see-through so underlying apps clearly show through while text stays crisp.
+const SUMMARY_POPUP_ALPHA: u8 = 192;
+
+pub fn open_victory_popup_cli() {
+    unsafe {
+        open_victory_popup(None);
+    }
+    // Give the background styling thread enough time to locate, position, and apply translucency
+    // when invoked as a one-shot CLI process.
+    std::thread::sleep(std::time::Duration::from_millis(2600));
+}
+
 unsafe fn open_victory_popup(just_finished: Option<&focus_tracker::SessionLogEntry>) {
     match focus_summary::generate_daily_summary_html(just_finished) {
         Ok(path) => {
             crate::diagnose::log(format!("focus_panel opened daily summary: {}", path.display()));
-            if !launch_browser_app_popup(&path, 960, 860) {
+            if !launch_browser_app_popup(&path, SUMMARY_POPUP_W, SUMMARY_POPUP_H) {
                 open_file_in_shell(&path);
             }
         }
@@ -768,6 +786,113 @@ fn find_chromium_app_browser() -> Option<std::path::PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// Prefer the extended (non-primary) monitor work area; fall back to primary when single-display.
+fn select_extended_monitor_work_area() -> Option<RECT> {
+    struct MonCollector {
+        extended: Option<RECT>,
+        primary: Option<RECT>,
+    }
+
+    unsafe extern "system" fn mon_cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let col = &mut *(lparam.0 as *mut MonCollector);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info).as_bool() {
+            if (info.dwFlags & MONITORINFOF_PRIMARY) == 0 {
+                if col.extended.is_none() {
+                    col.extended = Some(info.rcWork);
+                }
+            } else if col.primary.is_none() {
+                col.primary = Some(info.rcWork);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut col = MonCollector {
+        extended: None,
+        primary: None,
+    };
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(mon_cb),
+            LPARAM(&mut col as *mut MonCollector as isize),
+        );
+    }
+    col.extended.or(col.primary)
+}
+
+fn compute_popup_bounds_in_work_area(work: RECT, pref_w: i32, pref_h: i32) -> (i32, i32, i32, i32) {
+    let work_w = (work.right - work.left).max(400);
+    let work_h = (work.bottom - work.top).max(400);
+    let w = pref_w.min((work_w - 40).max(400));
+    let h = pref_h.min((work_h - 40).max(400));
+    let x = work.left + (work_w - w) / 2;
+    let y = work.top + (work_h - h) / 2;
+    (x, y, w, h)
+}
+
+fn find_summary_popup_windows() -> Vec<isize> {
+    struct Finder {
+        matches: Vec<isize>,
+    }
+
+    unsafe extern "system" fn win_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title.contains(SUMMARY_TITLE_MARKER) {
+                let finder = &mut *(lparam.0 as *mut Finder);
+                finder.matches.push(hwnd.0 as isize);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut finder = Finder {
+        matches: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(win_cb),
+            LPARAM(&mut finder as *mut Finder as isize),
+        );
+    }
+    finder.matches
+}
+
+unsafe fn apply_translucent_hud_style(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, alpha: u8) {
+    if !IsWindow(hwnd).as_bool() {
+        return;
+    }
+    let dark_mode: u32 = 1;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        (&dark_mode as *const u32).cast(),
+        std::mem::size_of::<u32>() as u32,
+    );
+    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    if (ex & WS_EX_LAYERED.0 as i32) == 0 {
+        let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as i32);
+    }
+    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+}
+
 fn launch_browser_app_popup(path: &std::path::Path, width: i32, height: i32) -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -775,15 +900,72 @@ fn launch_browser_app_popup(path: &std::path::Path, width: i32, height: i32) -> 
     let Some(browser) = find_chromium_app_browser() else {
         return false;
     };
+
+    // Close any previous Stage Clear popup so repeated clicks never stack duplicate windows.
+    let old_hwnds = find_summary_popup_windows();
+    for &raw in &old_hwnds {
+        unsafe {
+            let _ = PostMessageW(HWND(raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    let bounds = select_extended_monitor_work_area()
+        .map(|work| compute_popup_bounds_in_work_area(work, width, height));
     let url = path_to_file_url(path);
-    std::process::Command::new(browser)
-        .arg(format!("--app={url}"))
-        .arg(format!("--window-size={width},{height}"))
+
+    let mut cmd = std::process::Command::new(browser);
+    cmd.arg(format!("--app={url}"))
         .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .is_ok()
+        .arg("--no-default-browser-check");
+    if let Some((x, y, w, h)) = bounds {
+        cmd.arg(format!("--window-position={x},{y}"))
+            .arg(format!("--window-size={w},{h}"));
+    } else {
+        cmd.arg(format!("--window-size={width},{height}"));
+    }
+    if cmd.creation_flags(CREATE_NO_WINDOW).spawn().is_err() {
+        return false;
+    }
+
+    // Background watcher: locate the newly opened Stage Clear popup, pin it onto the extended
+    // display, keep it topmost, and apply translucent see-through opacity.
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut target: Option<isize> = None;
+        let started = std::time::Instant::now();
+        while std::time::Instant::now() < deadline {
+            let found = find_summary_popup_windows();
+            if let Some(&h) = found.iter().find(|h| !old_hwnds.contains(h)) {
+                target = Some(h);
+                break;
+            }
+            if started.elapsed() > std::time::Duration::from_millis(600) {
+                if let Some(&h) = found.first() {
+                    target = Some(h);
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        if let Some(raw_hwnd) = target {
+            let hwnd = HWND(raw_hwnd as *mut _);
+            let (x, y, w, h) = bounds.unwrap_or((120, 80, width, height));
+            for delay_ms in [0u64, 300, 800] {
+                if delay_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                unsafe {
+                    if !IsWindow(hwnd).as_bool() {
+                        break;
+                    }
+                    apply_translucent_hud_style(hwnd, x, y, w, h, SUMMARY_POPUP_ALPHA);
+                }
+            }
+        }
+    });
+
+    true
 }
 
 unsafe fn open_weekly_dashboard() {
@@ -1790,6 +1972,21 @@ mod tests {
             HoverTarget::Dashboard
         );
         assert_eq!(hit_test_button(40, 20, PANEL_WIDTH_DIP, 46, 96), HoverTarget::None);
+    }
+
+    #[test]
+    fn centers_popup_inside_negative_coordinate_extended_monitor() {
+        let ext = RECT {
+            left: -2560,
+            top: 0,
+            right: 0,
+            bottom: 1392,
+        };
+        let (x, y, w, h) = compute_popup_bounds_in_work_area(ext, 960, 860);
+        assert_eq!((w, h), (960, 860));
+        assert_eq!(x, -2560 + (2560 - 960) / 2);
+        assert_eq!(y, (1392 - 860) / 2);
+        assert!(x >= ext.left && x + w <= ext.right);
     }
 
     #[test]

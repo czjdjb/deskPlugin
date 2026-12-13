@@ -621,6 +621,7 @@ const SUMMARY_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="theme-color" content="#070b14" />
 <title>STAGE CLEAR - 今日通关结算</title>
 <style>
   :root {
@@ -1668,20 +1669,6 @@ function render() {
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') window.close();
   });
-
-  // Gently center the standalone --app popup window on screen without disturbing full browser windows.
-  try {
-    const isAppPopup = (window.outerHeight - window.innerHeight) < 95 && window.history.length <= 2;
-    if (isAppPopup && screen && screen.availWidth >= 1000) {
-      const targetW = Math.min(960, screen.availWidth - 40);
-      const targetH = Math.min(860, screen.availHeight - 40);
-      window.resizeTo(targetW, targetH);
-      window.moveTo(
-        Math.max(0, Math.round((screen.availWidth - targetW) / 2)),
-        Math.max(0, Math.round((screen.availHeight - targetH) / 2))
-      );
-    }
-  } catch (_) {}
 
   launchParticles(DATA.accent || 'gold');
 }

@@ -78,6 +78,14 @@ fn main() {
         let _ = focus_summary::generate_daily_summary_html(None);
         return;
     }
+    if args.iter().any(|a| a == "--open-focus-summary") {
+        unsafe {
+            use windows::Win32::UI::HiDpi::*;
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        focus_panel::open_victory_popup_cli();
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--taskbar-report") {
         unsafe {
             use windows::Win32::UI::HiDpi::*;
