@@ -29,6 +29,7 @@ mod taskbar_layout;
 mod focus_tracker;
 mod focus_panel;
 mod focus_dashboard;
+mod focus_summary;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -71,6 +72,10 @@ fn main() {
     }
     if args.iter().any(|a| a == "--focus-dashboard") {
         let _ = focus_dashboard::generate_weekly_dashboard_html();
+        return;
+    }
+    if args.iter().any(|a| a == "--focus-summary") {
+        let _ = focus_summary::generate_daily_summary_html(None);
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--taskbar-report") {

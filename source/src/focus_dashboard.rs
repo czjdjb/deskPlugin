@@ -71,7 +71,7 @@ pub fn dashboard_html_path() -> PathBuf {
 }
 
 /// Howard Hinnant's civil date algorithms (exact across leap years & month boundaries).
-fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+pub(crate) fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     let y = y as i64 - if m <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u64;
@@ -96,7 +96,7 @@ fn civil_from_days(z: i64) -> (i32, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-fn parse_ymd(s: &str) -> Option<(i32, u32, u32)> {
+pub(crate) fn parse_ymd(s: &str) -> Option<(i32, u32, u32)> {
     let mut parts = s.trim().split('-');
     let y: i32 = parts.next()?.parse().ok()?;
     let m: u32 = parts.next()?.parse().ok()?;
@@ -155,7 +155,7 @@ pub fn calendar_week_days(monday_z: i64) -> Vec<(i64, String, String, String)> {
         .collect()
 }
 
-fn read_session_jsonl(path: &Path) -> Vec<SessionLogEntry> {
+pub(crate) fn read_session_jsonl(path: &Path) -> Vec<SessionLogEntry> {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Vec::new();
     };

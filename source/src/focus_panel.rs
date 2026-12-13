@@ -43,6 +43,7 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 
 use crate::focus_dashboard;
+use crate::focus_summary;
 use crate::focus_tracker::{self, FocusCategory, FocusSnapshot, SessionState};
 use crate::native_interop;
 use crate::taskbar_layout::{self, Controls};
@@ -72,6 +73,7 @@ const CMD_OPEN_DATA: usize = 4102;
 const CMD_RESET_TODAY: usize = 4103;
 const CMD_OPEN_LOG: usize = 4104;
 const CMD_OPEN_DASHBOARD: usize = 4105;
+const CMD_OPEN_SUMMARY: usize = 4106;
 
 const TOOL_INFO_SIZE: u32 = std::mem::offset_of!(TTTOOLINFOW, lpReserved) as u32;
 
@@ -600,6 +602,7 @@ unsafe extern "system" fn focus_wnd_proc(
                         logged.is_some()
                     ));
                     repaint_now(hwnd, true);
+                    open_victory_popup(logged.as_ref());
                 }
                 HoverTarget::Dashboard => {
                     open_weekly_dashboard();
@@ -628,18 +631,19 @@ unsafe fn show_context_menu(hwnd: HWND) {
         .unwrap_or(true);
     let session_state = focus_tracker::snapshot().session_state;
 
-    let (lbl_toggle, lbl_dash, lbl_log, lbl_rules, lbl_data, lbl_reset) = if chinese {
+    let (lbl_toggle, lbl_summary, lbl_dash, lbl_log, lbl_rules, lbl_data, lbl_reset) = if chinese {
         (
             match session_state {
                 SessionState::WaitingToStart => "开始上班 (开启新一轮计时)",
                 SessionState::Paused => "开始上班 (恢复当前轮次)",
                 SessionState::Running => "开始吃饭 (暂停当前轮次)",
             },
+            "查看今日通关结算 (弹窗)",
             "打开按周聚焦统计图表 (网页)",
             "查看轮次日志 (focus-log.txt)",
             "编辑聚焦规则 (focus-rules.json)",
             "查看状态快照 (focus-time.json)",
-            "立即下班 (结束本轮并写入日志)",
+            "立即下班 (结束本轮并弹出今日总结)",
         )
     } else {
         (
@@ -648,15 +652,17 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 SessionState::Paused => "Resume Session",
                 SessionState::Running => "Pause Session",
             },
+            "Open Today's Stage Clear Summary",
             "Open Weekly Focus Chart (Web)",
             "Open Session Log (focus-log.txt)",
             "Edit Focus Rules (focus-rules.json)",
             "Open Focus State (focus-time.json)",
-            "Finish Session & Log (Reset)",
+            "Finish Session & Show Summary",
         )
     };
 
     let w_toggle = native_interop::wide_str(lbl_toggle);
+    let w_summary = native_interop::wide_str(lbl_summary);
     let w_dash = native_interop::wide_str(lbl_dash);
     let w_log = native_interop::wide_str(lbl_log);
     let w_rules = native_interop::wide_str(lbl_rules);
@@ -665,6 +671,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_PAUSE, PCWSTR::from_raw(w_toggle.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_RESET_TODAY, PCWSTR::from_raw(w_reset.as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_SUMMARY, PCWSTR::from_raw(w_summary.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_DASHBOARD, PCWSTR::from_raw(w_dash.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_LOG, PCWSTR::from_raw(w_log.as_ptr()));
     let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_RULES, PCWSTR::from_raw(w_rules.as_ptr()));
@@ -690,6 +697,9 @@ unsafe fn show_context_menu(hwnd: HWND) {
             focus_tracker::toggle_manual_pause();
             repaint_now(hwnd, true);
         }
+        CMD_OPEN_SUMMARY => {
+            open_victory_popup(None);
+        }
         CMD_OPEN_DASHBOARD => {
             open_weekly_dashboard();
         }
@@ -710,11 +720,70 @@ unsafe fn show_context_menu(hwnd: HWND) {
             open_file_in_shell(&path);
         }
         CMD_RESET_TODAY => {
-            focus_tracker::reset_today();
+            let logged = focus_tracker::reset_today();
             repaint_now(hwnd, true);
+            open_victory_popup(logged.as_ref());
         }
         _ => {}
     }
+}
+
+unsafe fn open_victory_popup(just_finished: Option<&focus_tracker::SessionLogEntry>) {
+    match focus_summary::generate_daily_summary_html(just_finished) {
+        Ok(path) => {
+            crate::diagnose::log(format!("focus_panel opened daily summary: {}", path.display()));
+            if !launch_browser_app_popup(&path, 960, 860) {
+                open_file_in_shell(&path);
+            }
+        }
+        Err(err) => {
+            crate::diagnose::log_error("focus_panel failed to build daily summary", err);
+        }
+    }
+}
+
+fn path_to_file_url(path: &std::path::Path) -> String {
+    let raw = path.display().to_string().replace('\\', "/");
+    let encoded = raw.replace('%', "%25").replace(' ', "%20").replace('#', "%23");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if encoded.starts_with('/') {
+        format!("file://{encoded}?t={stamp}")
+    } else {
+        format!("file:///{encoded}?t={stamp}")
+    }
+}
+
+fn find_chromium_app_browser() -> Option<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)", "LocalAppData"] {
+        if let Ok(base) = std::env::var(env_key) {
+            let root = std::path::PathBuf::from(base);
+            candidates.push(root.join(r"Google\Chrome\Application\chrome.exe"));
+            candidates.push(root.join(r"Microsoft\Edge\Application\msedge.exe"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn launch_browser_app_popup(path: &std::path::Path, width: i32, height: i32) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let Some(browser) = find_chromium_app_browser() else {
+        return false;
+    };
+    let url = path_to_file_url(path);
+    std::process::Command::new(browser)
+        .arg(format!("--app={url}"))
+        .arg(format!("--window-size={width},{height}"))
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .is_ok()
 }
 
 unsafe fn open_weekly_dashboard() {
@@ -1468,9 +1537,9 @@ fn sync_tooltips(
     };
 
     let reset_tip = if style.chinese {
-        "立即下班：结束当前轮次并写入日志，时钟归零待命".to_string()
+        "立即下班：结束当前轮次、写入日志并弹出今日通关总结".to_string()
     } else {
-        "Finish current session, append log, and reset to 00:00:00".to_string()
+        "Finish current session, log, and show daily Stage Clear summary".to_string()
     };
 
     let dash_tip = if style.chinese {
