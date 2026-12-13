@@ -1,0 +1,20 @@
+# Runtime artifacts, local user data, logs, backups, and binaries
+bin/
+data/
+tmp/
+backup/
+source/target/
+
+# OAuth client secrets (keep local only; see source/agy-oauth-client.example.json)
+source/agy-oauth-client.json
+
+# Legacy local one-off repair scripts and diagnostic reports
+deploy.ps1
+move-to-secondary.ps1
+patch_source.py
+restore.ps1
+Restore-Recovery-20261110.ps1
+layout-verification.json
+verification.json
+*.md
+!README.md
