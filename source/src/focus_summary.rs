@@ -131,24 +131,24 @@ fn compute_rank(
         );
     }
 
-    // Composite 0..100 score: up to 70 pts from work duration (full at 10h), up to 30 pts from work purity.
-    let dur_pts = ((work_secs as f64 / (10.0 * 3600.0)).min(1.0) * 70.0).round() as u32;
+    // Composite 0..100 score: up to 70 pts from work duration (full at 12h), up to 30 pts from work purity.
+    let dur_pts = ((work_secs as f64 / (12.0 * 3600.0)).min(1.0) * 70.0).round() as u32;
     let purity_pts = ((work_pct as f64 / 100.0) * 30.0).round() as u32;
     let score = (dur_pts + purity_pts).clamp(1, 100);
 
-    if (work_secs >= 10 * 3600 + 1800 && work_pct >= 85) || work_secs >= 12 * 3600 {
+    if (work_secs >= 12 * 3600 + 1800 && work_pct >= 85) || work_secs >= 14 * 3600 {
         (
             "SSS",
             "传说战神",
-            "硬核高能拉满！单日突破 10.5 小时超高强度专注，这一战足以载入个人战史，收工好好休息！",
+            "硬核高能拉满！单日突破 12.5 小时超高强度专注，这一战足以载入个人战史，收工好好休息！",
             "gold",
             score.max(96),
         )
-    } else if (work_secs >= 9 * 3600 + 1800 && work_pct >= 82) || work_secs >= 10 * 3600 + 1800 {
+    } else if (work_secs >= 10 * 3600 + 1800 && work_pct >= 82) || work_secs >= 11 * 3600 + 1800 {
         (
             "SS",
             "王牌输出",
-            "高强度稳态输出，节奏与定力双在线，离传说 SSS 只差临门一脚！",
+            "高强度稳态输出，单日突破 10.5 小时专注，节奏与定力双在线，离传说 SSS 只差临门一脚！",
             "gold",
             score.max(90),
         )
@@ -208,11 +208,11 @@ fn build_achievements(
         return badges;
     }
 
-    if work_secs >= 10 * 3600 {
+    if work_secs >= 12 * 3600 {
         badges.push(SummaryBadge {
             icon: "🏆".into(),
             title: "全勤战士".into(),
-            desc: "单日有效工作突破 10 小时大关".into(),
+            desc: "单日有效工作突破 12 小时大关".into(),
             tier: "gold".into(),
         });
     } else if work_secs >= 7 * 3600 {
@@ -685,16 +685,32 @@ mod tests {
         assert!(payload_a.achievements.iter().any(|b| b.title == "零摸鱼通关"));
         assert_eq!(payload_a.top_apps[0].name, "Antigravity");
 
-        let entry_sss = SessionLogEntry {
+        let entry_ss = SessionLogEntry {
             work_secs: 11 * 3600,
             total_secs: 11 * 3600 + 600,
+            ..entry_a.clone()
+        };
+        let payload_ss = build_summary_payload(
+            2026,
+            12,
+            13,
+            "2026-12-13 22:30:00",
+            &store,
+            &[entry_ss.clone()],
+            Some(&entry_ss),
+        );
+        assert_eq!(payload_ss.rank, "SS");
+
+        let entry_sss = SessionLogEntry {
+            work_secs: 13 * 3600,
+            total_secs: 13 * 3600 + 600,
             ..entry_a
         };
         let payload_sss = build_summary_payload(
             2026,
             12,
             13,
-            "2026-12-13 22:30:00",
+            "2026-12-13 23:30:00",
             &store,
             &[entry_sss.clone()],
             Some(&entry_sss),
