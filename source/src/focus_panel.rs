@@ -1014,6 +1014,20 @@ fn parse_alpha_from_title(title: &str) -> Option<u8> {
     rest[..end].trim().parse::<u8>().ok().map(|a| a.clamp(140, 255))
 }
 
+unsafe fn apply_window_opacity(hwnd: HWND, alpha: u8) {
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+    if alpha >= 255 {
+        if (ex & WS_EX_LAYERED.0 as i32) != 0 {
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as i32));
+        }
+    } else {
+        if (ex & WS_EX_LAYERED.0 as i32) == 0 {
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as i32);
+        }
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    }
+}
+
 unsafe fn apply_translucent_hud_style(
     hwnd: HWND,
     x: i32,
@@ -1107,11 +1121,7 @@ unsafe fn apply_translucent_hud_style(
         }
     }
 
-    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-    if (ex & WS_EX_LAYERED.0 as i32) == 0 {
-        let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as i32);
-    }
-    let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    apply_window_opacity(hwnd, alpha);
     applied_clip
 }
 
@@ -1205,12 +1215,7 @@ fn launch_browser_app_popup(path: &std::path::Path, width: i32, height: i32) -> 
                             if next_alpha != active_alpha {
                                 active_alpha = next_alpha;
                                 focus_summary::save_summary_alpha(active_alpha);
-                                let _ = SetLayeredWindowAttributes(
-                                    hwnd,
-                                    COLORREF(0),
-                                    active_alpha,
-                                    LWA_ALPHA,
-                                );
+                                apply_window_opacity(hwnd, active_alpha);
                             }
                         }
                     }

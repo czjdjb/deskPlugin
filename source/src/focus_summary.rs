@@ -80,7 +80,7 @@ pub struct SummaryPayload {
     pub initial_alpha: u8,
 }
 
-pub const DEFAULT_SUMMARY_ALPHA: u8 = 228;
+pub const DEFAULT_SUMMARY_ALPHA: u8 = 255;
 
 pub fn summary_alpha_path() -> PathBuf {
     focus_tracker::data_dir().join("focus-summary-alpha.txt")

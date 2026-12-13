@@ -12,9 +12,9 @@
     --surface-hi: #181c27;
     --line: rgba(243, 241, 234, 0.11);
     --line-strong: rgba(243, 241, 234, 0.20);
-    --bone: #f3f1ea;
-    --ash: #8b909e;
-    --ash-dim: #5f6573;
+    --bone: #f8fafc;
+    --ash: #a3aab8;
+    --ash-dim: #7f8798;
     --work: #60a5fa;
     --fun: #f87171;
     --other: #a78bfa;
@@ -772,7 +772,7 @@
       <div class="alpha-ctl" title="实时调整窗口不透明度 (越高越实，越低越透)">
         <span class="alpha-lbl">不透明</span>
         <button class="alpha-step" id="btn-alpha-down" type="button" aria-label="更透明">−</button>
-        <span class="alpha-val" id="alpha-val">89%</span>
+        <span class="alpha-val" id="alpha-val">100%</span>
         <button class="alpha-step" id="btn-alpha-up" type="button" aria-label="更清晰">+</button>
       </div>
       <button class="icon-btn" id="btn-sound-top" type="button" title="播放过关音效">♪ 音效</button>
@@ -1220,7 +1220,7 @@ function render() {
 
   document.getElementById('btn-dashboard').href = DATA.dashboard_href || 'focus-dashboard.html';
 
-  let currentAlpha = Math.max(140, Math.min(255, Number(DATA.initial_alpha) || 228));
+  let currentAlpha = Math.max(140, Math.min(255, Number(DATA.initial_alpha) || 255));
   const syncAlpha = (nextAlpha) => {
     currentAlpha = Math.max(140, Math.min(255, Math.round(nextAlpha)));
     const pct = Math.round((currentAlpha / 255) * 100);
