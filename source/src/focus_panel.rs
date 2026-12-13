@@ -2,6 +2,7 @@
 //! Other focus clocks (`00:00:00`), interactive Start/Pause and Reset buttons,
 //! ClearType rendering, hover breakdown tooltip, and a right-click menu.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{w, PCWSTR, PWSTR};
@@ -31,10 +32,11 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     EnumWindows, GetClientRect, GetCursorPos, GetParent, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, IsWindow, IsWindowVisible, LoadCursorW, PostMessageW, RegisterClassExW,
-    SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongW,
-    SetWindowPos, ShowWindow, TrackPopupMenu, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, GWL_EXSTYLE, HMENU, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LWA_ALPHA,
+    GetWindowTextW, IsWindow, IsWindowVisible, LoadCursorW, MessageBoxW, PostMessageW,
+    RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongW, SetWindowPos, ShowWindow, TrackPopupMenu, UpdateLayeredWindow, CS_HREDRAW,
+    CS_VREDRAW, CW_USEDEFAULT, GWL_EXSTYLE, HMENU, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDYES,
+    LWA_ALPHA, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
     MF_SEPARATOR, MF_STRING, MONITORINFOF_PRIMARY, SWP_NOACTIVATE, SWP_NOSIZE, SWP_SHOWWINDOW,
     SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY,
     TPM_RETURNCMD, ULW_ALPHA, WINDOW_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -599,13 +601,7 @@ unsafe extern "system" fn focus_wnd_proc(
                     repaint_now(hwnd, true);
                 }
                 HoverTarget::Reset => {
-                    let logged = focus_tracker::reset_today();
-                    crate::diagnose::log(format!(
-                        "focus_panel reset_today clicked logged={}",
-                        logged.is_some()
-                    ));
-                    repaint_now(hwnd, true);
-                    open_victory_popup(logged.as_ref());
+                    confirm_and_finish_session(hwnd);
                 }
                 HoverTarget::Dashboard => {
                     open_weekly_dashboard();
@@ -723,12 +719,85 @@ unsafe fn show_context_menu(hwnd: HWND) {
             open_file_in_shell(&path);
         }
         CMD_RESET_TODAY => {
-            let logged = focus_tracker::reset_today();
-            repaint_now(hwnd, true);
-            open_victory_popup(logged.as_ref());
+            confirm_and_finish_session(hwnd);
         }
         _ => {}
     }
+}
+
+static CONFIRMING_RESET: AtomicBool = AtomicBool::new(false);
+
+unsafe fn confirm_and_finish_session(hwnd: HWND) {
+    if CONFIRMING_RESET.swap(true, Ordering::AcqRel) {
+        return;
+    }
+
+    let chinese = STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last_style
+        .map(|s| s.chinese)
+        .unwrap_or(true);
+    let snap = focus_tracker::snapshot();
+    let total = snap.total_secs();
+
+    let (title, body) = if chinese {
+        if snap.session_state != SessionState::WaitingToStart && total > 0 {
+            (
+                "确认下班".to_string(),
+                format!(
+                    "确定要立即下班并结束本轮计时吗？\n\n当前本轮累计：\n工作 {}  |  娱乐 {}  |  其他 {}\n\n确认后将写入日志、时钟归零，并弹出今日通关结算。",
+                    focus_tracker::format_hms(snap.work_secs),
+                    focus_tracker::format_hms(snap.entertainment_secs),
+                    focus_tracker::format_hms(snap.other_secs),
+                ),
+            )
+        } else {
+            (
+                "确认下班".to_string(),
+                "当前尚未开始新一轮计时。\n确定要直接打开今日通关结算吗？".to_string(),
+            )
+        }
+    } else if snap.session_state != SessionState::WaitingToStart && total > 0 {
+        (
+            "Confirm Finish".to_string(),
+            format!(
+                "Finish the current session and clock out now?\n\nWork {} | Fun {} | Other {}\n\nThis will save the session log, reset clocks to 00:00:00, and open today's summary.",
+                focus_tracker::format_hms(snap.work_secs),
+                focus_tracker::format_hms(snap.entertainment_secs),
+                focus_tracker::format_hms(snap.other_secs),
+            ),
+        )
+    } else {
+        (
+            "Confirm Finish".to_string(),
+            "No active session is running.\nOpen today's Stage Clear summary anyway?".to_string(),
+        )
+    };
+
+    let w_title = native_interop::wide_str(&title);
+    let w_body = native_interop::wide_str(&body);
+    let res = MessageBoxW(
+        HWND::default(),
+        PCWSTR::from_raw(w_body.as_ptr()),
+        PCWSTR::from_raw(w_title.as_ptr()),
+        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+    );
+
+    CONFIRMING_RESET.store(false, Ordering::Release);
+
+    if res != IDYES {
+        crate::diagnose::log("focus_panel reset_today cancelled by user");
+        return;
+    }
+
+    let logged = focus_tracker::reset_today();
+    crate::diagnose::log(format!(
+        "focus_panel reset_today confirmed logged={}",
+        logged.is_some()
+    ));
+    repaint_now(hwnd, true);
+    open_victory_popup(logged.as_ref());
 }
 
 const SUMMARY_TITLE_MARKER: &str = "STAGE CLEAR - 今日通关结算";
