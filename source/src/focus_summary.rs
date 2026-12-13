@@ -131,57 +131,57 @@ fn compute_rank(
         );
     }
 
-    // Composite 0..100 score: up to 70 pts from work duration (full at 6h), up to 30 pts from work purity.
-    let dur_pts = ((work_secs as f64 / (6.0 * 3600.0)).min(1.0) * 70.0).round() as u32;
+    // Composite 0..100 score: up to 70 pts from work duration (full at 10h), up to 30 pts from work purity.
+    let dur_pts = ((work_secs as f64 / (10.0 * 3600.0)).min(1.0) * 70.0).round() as u32;
     let purity_pts = ((work_pct as f64 / 100.0) * 30.0).round() as u32;
     let score = (dur_pts + purity_pts).clamp(1, 100);
 
-    if (work_secs >= 7 * 3600 && work_pct >= 75) || work_secs >= 8 * 3600 {
+    if (work_secs >= 10 * 3600 + 1800 && work_pct >= 85) || work_secs >= 12 * 3600 {
         (
             "SSS",
             "传说战神",
-            "满格专注火力全开！今天的输出强度足以载入个人战史，收工好好犒劳自己。",
+            "硬核高能拉满！单日突破 10.5 小时超高强度专注，这一战足以载入个人战史，收工好好休息！",
             "gold",
             score.max(96),
         )
-    } else if (work_secs >= 5 * 3600 + 1800 && work_pct >= 70) || work_secs >= 6 * 3600 + 1800 {
+    } else if (work_secs >= 9 * 3600 + 1800 && work_pct >= 82) || work_secs >= 10 * 3600 + 1800 {
         (
             "SS",
             "王牌输出",
-            "高质量稳态推进，节奏与定力双在线，这一关打得非常漂亮！",
+            "高强度稳态输出，节奏与定力双在线，离传说 SSS 只差临门一脚！",
             "gold",
             score.max(90),
         )
-    } else if (work_secs >= 4 * 3600 && work_pct >= 65) || work_secs >= 5 * 3600 {
+    } else if (work_secs >= 8 * 3600 + 1800 && work_pct >= 78) || work_secs >= 9 * 3600 + 1800 {
         (
             "S",
             "高效通关",
-            "主线任务扎实落地，效率稳稳在线，放心合上电脑享受下班时光！",
+            "全天火力稳定在线，主线任务扎实推进，放心合上电脑享受下班时光！",
             "gold",
             score.max(82),
         )
-    } else if (work_secs >= 2 * 3600 + 1800 && work_pct >= 55) || work_secs >= 3 * 3600 {
+    } else if (work_secs >= 7 * 3600 && work_pct >= 75) || work_secs >= 8 * 3600 {
         (
             "A",
             "稳健推进",
-            "今天的专注节奏很稳，该推进的都往前走了一大步，明天继续冲击 S 级！",
+            "稳稳拿下一整天高强度专注基本盘，状态很扎实，继续向 S 级冲刺！",
             "cyan",
             score.max(70),
         )
-    } else if work_secs >= 3600 || total_secs >= 5400 {
+    } else if (work_secs >= 4 * 3600 + 1800 && work_pct >= 60) || work_secs >= 5 * 3600 + 1800 {
         let quote = if entertainment_secs > work_secs {
             "今日顺利打卡过关，娱乐时间稍微占了点上风，明天把主线火力拉回来！"
         } else {
-            "小步快跑也是实打实的进度，今天稳稳收官，保持节奏！"
+            "半日以上有效推进，稳稳攒下实打实的进度，明天继续加码！"
         };
-        ("B", "小有收获", quote, "emerald", score.max(52))
+        ("B", "小有收获", quote, "emerald", score.max(50))
     } else {
         (
             "C",
             "热身打卡",
-            "已成功点亮今日出战记录，万事开头难，下一回合继续蓄力！",
+            "已成功点亮今日出战记录，离高强度 A 级还有空间，下一回合继续蓄力！",
             "violet",
-            score.max(25),
+            score.max(15),
         )
     }
 }
@@ -208,18 +208,18 @@ fn build_achievements(
         return badges;
     }
 
-    if work_secs >= 6 * 3600 {
+    if work_secs >= 10 * 3600 {
         badges.push(SummaryBadge {
             icon: "🏆".into(),
             title: "全勤战士".into(),
-            desc: "单日有效工作突破 6 小时大关".into(),
+            desc: "单日有效工作突破 10 小时大关".into(),
             tier: "gold".into(),
         });
-    } else if work_secs >= 4 * 3600 {
+    } else if work_secs >= 7 * 3600 {
         badges.push(SummaryBadge {
             icon: "⚡".into(),
             title: "深度心流".into(),
-            desc: "单日有效工作突破 4 小时".into(),
+            desc: "单日有效工作突破 7 小时".into(),
             tier: "gold".into(),
         });
     }
@@ -1685,7 +1685,7 @@ mod tests {
     use crate::focus_tracker::DailyArchive;
 
     #[test]
-    fn ranks_high_focus_day_as_sss_and_unlocks_badges() {
+    fn ranks_seven_and_half_hours_as_a_and_eleven_hours_as_sss() {
         let mut store = FocusStore {
             date: "2026-12-13".into(),
             session_state: SessionState::WaitingToStart,
@@ -1707,7 +1707,7 @@ mod tests {
         };
         store.sessions_logged_today = 1;
 
-        let entry = SessionLogEntry {
+        let entry_a = SessionLogEntry {
             date: "2026-12-13".into(),
             session_index: 1,
             started_at: "2026-12-13 09:00:00".into(),
@@ -1725,26 +1725,43 @@ mod tests {
             ],
         };
 
-        let payload = build_summary_payload(
+        let payload_a = build_summary_payload(
             2026,
             12,
             13,
             "2026-12-13 18:30:00",
             &store,
-            &[entry.clone()],
-            Some(&entry),
+            &[entry_a.clone()],
+            Some(&entry_a),
         );
 
-        assert_eq!(payload.rank, "SSS");
-        assert_eq!(payload.stage_number, 3);
-        assert_eq!(payload.streak_days, 3);
-        assert!(payload.is_new_record);
-        assert!(payload.has_just_finished);
-        assert_eq!(payload.yesterday_work_secs, Some(5 * 3600));
-        assert!(payload.achievements.iter().any(|b| b.title == "全勤战士"));
-        assert!(payload.achievements.iter().any(|b| b.title == "刷新纪录"));
-        assert!(payload.achievements.iter().any(|b| b.title == "零摸鱼通关"));
-        assert_eq!(payload.top_apps[0].name, "Antigravity");
+        assert_eq!(payload_a.rank, "A");
+        assert_eq!(payload_a.stage_number, 3);
+        assert_eq!(payload_a.streak_days, 3);
+        assert!(payload_a.is_new_record);
+        assert!(payload_a.has_just_finished);
+        assert_eq!(payload_a.yesterday_work_secs, Some(5 * 3600));
+        assert!(payload_a.achievements.iter().any(|b| b.title == "深度心流"));
+        assert!(payload_a.achievements.iter().any(|b| b.title == "刷新纪录"));
+        assert!(payload_a.achievements.iter().any(|b| b.title == "零摸鱼通关"));
+        assert_eq!(payload_a.top_apps[0].name, "Antigravity");
+
+        let entry_sss = SessionLogEntry {
+            work_secs: 11 * 3600,
+            total_secs: 11 * 3600 + 600,
+            ..entry_a
+        };
+        let payload_sss = build_summary_payload(
+            2026,
+            12,
+            13,
+            "2026-12-13 22:30:00",
+            &store,
+            &[entry_sss.clone()],
+            Some(&entry_sss),
+        );
+        assert_eq!(payload_sss.rank, "SSS");
+        assert!(payload_sss.achievements.iter().any(|b| b.title == "全勤战士"));
     }
 
     #[test]
