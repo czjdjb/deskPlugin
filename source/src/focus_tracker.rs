@@ -81,6 +81,7 @@ impl FocusCategory {
 pub struct FocusRules {
     pub entertainment_domains: Vec<String>,
     pub entertainment_title_keywords: Vec<String>,
+    pub entertainment_processes: Vec<String>,
     pub browser_processes: Vec<String>,
     pub work_processes: Vec<String>,
     pub work_path_keywords: Vec<String>,
@@ -106,6 +107,9 @@ impl Default for FocusRules {
                 "哔哩哔哩".into(),
                 "抖音".into(),
                 "douyin".into(),
+            ],
+            entertainment_processes: vec![
+                "cloudmusic.exe".into(),
             ],
             browser_processes: vec![
                 "chrome.exe".into(),
@@ -646,7 +650,17 @@ pub fn classify_window(
         return (FocusCategory::Work, exe_name.to_string());
     }
 
-    // 2. Work applications by process name or executable path keyword.
+    // 2. Desktop entertainment applications (e.g. NetEase Cloud Music).
+    if rules
+        .entertainment_processes
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case(&exe_lower))
+    {
+        let label = friendly_app_label(&exe_lower, &path_lower, exe_name);
+        return (FocusCategory::Entertainment, label);
+    }
+
+    // 3. Work applications by process name or executable path keyword.
     if rules
         .work_processes
         .iter()
@@ -2013,7 +2027,10 @@ mod tests {
         assert_eq!(c5b, FocusCategory::Work);
 
         let (c5c, _) = classify_window("cloudmusic.exe", r"C:\Netease\cloudmusic.exe", "网易云音乐", None, &rules);
-        assert_eq!(c5c, FocusCategory::Other);
+        assert_eq!(c5c, FocusCategory::Entertainment);
+
+        let (c5d, _) = classify_window("foobar_random.exe", r"C:\Misc\foobar_random.exe", "Misc", None, &rules);
+        assert_eq!(c5d, FocusCategory::Other);
 
         let (c6, _) = classify_window("explorer.exe", r"C:\Windows\explorer.exe", "下载", None, &rules);
         assert_eq!(c6, FocusCategory::Work);
