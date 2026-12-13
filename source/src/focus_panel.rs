@@ -8,11 +8,11 @@ use std::sync::Mutex;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
-    DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWCP_DONOTROUND, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRoundRectRgn,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRectRgn,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EnumDisplayMonitors, FillRect,
     GetDC, GetMonitorInfoW, GetTextExtentPoint32W, MonitorFromWindow, ReleaseDC, RoundRect,
     SelectObject, SetBkMode, SetTextColor, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER,
@@ -36,9 +36,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DestroyWindow, EnumWindows, GetClientRect, GetCursorPos, GetParent, GetWindowLongW,
-    GetWindowRect, GetWindowTextW, IsWindow, IsWindowVisible, LoadCursorW, MessageBoxW,
-    PostMessageW, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
+    DestroyWindow, EnumWindows, FindWindowExW, GetClientRect, GetCursorPos, GetParent,
+    GetWindowLongW, GetWindowRect, GetWindowTextW, IsWindow, IsWindowVisible, LoadCursorW,
+    MessageBoxW, PostMessageW, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, SetWindowsHookExW, ShowWindow,
     TrackPopupMenu, UnhookWindowsHookEx, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
     CW_USEDEFAULT, GWL_EXSTYLE, HCBT_ACTIVATE, HHOOK, HMENU, HWND_TOPMOST, IDC_ARROW, IDC_HAND,
@@ -867,10 +867,8 @@ unsafe fn confirm_and_finish_session(hwnd: HWND) {
 const SUMMARY_TITLE_MARKER: &str = "STAGE CLEAR - 今日通关结算";
 const SUMMARY_POPUP_W: i32 = 960;
 const SUMMARY_POPUP_H: i32 = 760;
-// Chrome --app top titlebar is 31px at 96 DPI (measured); clip 33px to remove it cleanly.
-const CHROME_APP_TITLEBAR_DIP: i32 = 33;
-// ~76% opaque / 24% see-through so underlying apps clearly show through while text stays crisp.
-const SUMMARY_POPUP_ALPHA: u8 = 194;
+// Fallback Chrome --app top titlebar height at 96 DPI when child viewport HWND isn't queried yet.
+const CHROME_APP_TITLEBAR_DIP: i32 = 31;
 
 pub fn open_victory_popup_cli() {
     unsafe {
@@ -1009,9 +1007,24 @@ fn find_summary_popup_windows() -> Vec<isize> {
     finder.matches
 }
 
-unsafe fn apply_translucent_hud_style(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, alpha: u8) {
+fn parse_alpha_from_title(title: &str) -> Option<u8> {
+    let start = title.find("[alpha=")?;
+    let rest = &title[start + 7..];
+    let end = rest.find(']')?;
+    rest[..end].trim().parse::<u8>().ok().map(|a| a.clamp(140, 255))
+}
+
+unsafe fn apply_translucent_hud_style(
+    hwnd: HWND,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    alpha: u8,
+    reposition: bool,
+) -> Option<[i32; 4]> {
     if !IsWindow(hwnd).as_bool() {
-        return;
+        return None;
     }
     let dark_mode: u32 = 1;
     let _ = DwmSetWindowAttribute(
@@ -1020,12 +1033,25 @@ unsafe fn apply_translucent_hud_style(hwnd: HWND, x: i32, y: i32, w: i32, h: i32
         (&dark_mode as *const u32).cast(),
         std::mem::size_of::<u32>() as u32,
     );
-    let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+    let corner_pref = DWMWCP_DONOTROUND.0 as u32;
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        (&corner_pref as *const u32).cast(),
+        std::mem::size_of::<u32>() as u32,
+    );
+    if reposition {
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+    }
 
-    // Clip off the browser app titlebar and invisible DWM shadow border so the popup
-    // floats as a pure borderless rounded HUD slab over underlying apps.
+    // Clip cleanly to the exact Chromium web viewport (`Chrome_RenderWidgetHostHWND`) so
+    // Chrome's top gray titlebar and left/right/bottom 1px light borders vanish uniformly
+    // on all 4 sides without jagged round-rect clipping artifacts.
+    let mut applied_clip = None;
     let mut win_rc = RECT::default();
     if GetWindowRect(hwnd, &mut win_rc).is_ok() {
+        let win_w = win_rc.right - win_rc.left;
+        let win_h = win_rc.bottom - win_rc.top;
         let mut frame_rc = win_rc;
         let _ = DwmGetWindowAttribute(
             hwnd,
@@ -1033,17 +1059,50 @@ unsafe fn apply_translucent_hud_style(hwnd: HWND, x: i32, y: i32, w: i32, h: i32
             (&mut frame_rc as *mut RECT).cast(),
             std::mem::size_of::<RECT>() as u32,
         );
-        let dpi = GetDpiForWindow(hwnd).max(96);
-        let title_crop = sc_dpi(CHROME_APP_TITLEBAR_DIP, dpi);
-        let corner_diam = sc_dpi(28, dpi);
-        let r_left = (frame_rc.left - win_rc.left).max(0);
-        let r_top = (frame_rc.top - win_rc.top).max(0) + title_crop;
-        let r_right = (frame_rc.right - win_rc.left).min(win_rc.right - win_rc.left);
-        let r_bottom = (frame_rc.bottom - win_rc.top).min(win_rc.bottom - win_rc.top);
+        let frame_h = frame_rc.bottom - frame_rc.top;
+
+        let mut clip_rect: Option<[i32; 4]> = None;
+        if let Ok(web_hwnd) = FindWindowExW(
+            hwnd,
+            HWND::default(),
+            w!("Chrome_RenderWidgetHostHWND"),
+            PCWSTR::null(),
+        ) {
+            let mut web_rc = RECT::default();
+            if GetWindowRect(web_hwnd, &mut web_rc).is_ok() {
+                let web_w = web_rc.right - web_rc.left;
+                let web_h = web_rc.bottom - web_rc.top;
+                if web_w > 200 && web_h > 200 && web_h <= frame_h {
+                    clip_rect = Some([
+                        (web_rc.left - win_rc.left).max(0),
+                        (web_rc.top - win_rc.top).max(0),
+                        (web_rc.right - win_rc.left).min(win_w),
+                        (web_rc.bottom - win_rc.top).min(win_h),
+                    ]);
+                }
+            }
+        }
+
+        let [r_left, r_top, r_right, r_bottom] = clip_rect.unwrap_or_else(|| {
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let title_crop = sc_dpi(CHROME_APP_TITLEBAR_DIP, dpi);
+            let side_trim = sc_dpi(1, dpi).max(1);
+            [
+                (frame_rc.left - win_rc.left).max(0) + side_trim,
+                (frame_rc.top - win_rc.top).max(0) + title_crop,
+                ((frame_rc.right - win_rc.left).min(win_w) - side_trim).max(0),
+                ((frame_rc.bottom - win_rc.top).min(win_h) - side_trim).max(0),
+            ]
+        });
+
         if r_right - r_left > 200 && r_bottom - r_top > 200 {
-            let rgn = CreateRoundRectRgn(r_left, r_top, r_right, r_bottom, corner_diam, corner_diam);
-            if !rgn.is_invalid() && SetWindowRgn(hwnd, rgn, BOOL(1)) == 0 {
-                let _ = DeleteObject(rgn);
+            let rgn = CreateRectRgn(r_left, r_top, r_right, r_bottom);
+            if !rgn.is_invalid() {
+                if SetWindowRgn(hwnd, rgn, BOOL(1)) == 0 {
+                    let _ = DeleteObject(rgn);
+                } else {
+                    applied_clip = Some([r_left, r_top, r_right, r_bottom]);
+                }
             }
         }
     }
@@ -1053,6 +1112,7 @@ unsafe fn apply_translucent_hud_style(hwnd: HWND, x: i32, y: i32, w: i32, h: i32
         let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as i32);
     }
     let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+    applied_clip
 }
 
 fn launch_browser_app_popup(path: &std::path::Path, width: i32, height: i32) -> bool {
@@ -1089,8 +1149,11 @@ fn launch_browser_app_popup(path: &std::path::Path, width: i32, height: i32) -> 
         return false;
     }
 
+    let initial_alpha = focus_summary::load_summary_alpha();
+
     // Background watcher: locate the newly opened Stage Clear popup, pin it onto the extended
-    // display, keep it topmost, and apply translucent see-through opacity.
+    // display, strip browser borders cleanly, apply saved translucency, and respond live to
+    // in-window opacity adjustments (`[alpha=NNN]` in title) until the popup closes.
     std::thread::spawn(move || {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut target: Option<isize> = None;
@@ -1113,15 +1176,44 @@ fn launch_browser_app_popup(path: &std::path::Path, width: i32, height: i32) -> 
         if let Some(raw_hwnd) = target {
             let hwnd = HWND(raw_hwnd as *mut _);
             let (x, y, w, h) = bounds.unwrap_or((120, 80, width, height));
-            for delay_ms in [0u64, 300, 800] {
+            let mut active_alpha = initial_alpha;
+            for delay_ms in [0u64, 220, 650] {
                 if delay_ms > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(delay_ms));
                 }
                 unsafe {
                     if !IsWindow(hwnd).as_bool() {
+                        return;
+                    }
+                    let _ = apply_translucent_hud_style(hwnd, x, y, w, h, active_alpha, true);
+                }
+            }
+
+            // Lightweight live watcher for in-HUD opacity controls while the popup stays open.
+            let mut title_buf = [0u16; 256];
+            let watch_deadline = std::time::Instant::now() + std::time::Duration::from_secs(60 * 60);
+            while std::time::Instant::now() < watch_deadline {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                unsafe {
+                    if !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
                         break;
                     }
-                    apply_translucent_hud_style(hwnd, x, y, w, h, SUMMARY_POPUP_ALPHA);
+                    let len = GetWindowTextW(hwnd, &mut title_buf);
+                    if len > 0 {
+                        let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+                        if let Some(next_alpha) = parse_alpha_from_title(&title) {
+                            if next_alpha != active_alpha {
+                                active_alpha = next_alpha;
+                                focus_summary::save_summary_alpha(active_alpha);
+                                let _ = SetLayeredWindowAttributes(
+                                    hwnd,
+                                    COLORREF(0),
+                                    active_alpha,
+                                    LWA_ALPHA,
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2134,6 +2226,13 @@ mod tests {
             HoverTarget::Dashboard
         );
         assert_eq!(hit_test_button(40, 20, PANEL_WIDTH_DIP, 46, 96), HoverTarget::None);
+    }
+
+    #[test]
+    fn parses_and_clamps_live_alpha_tag_from_window_title() {
+        assert_eq!(parse_alpha_from_title("STAGE CLEAR - 今日通关结算 [alpha=228]"), Some(228));
+        assert_eq!(parse_alpha_from_title("STAGE CLEAR - 今日通关结算 [alpha=10]"), Some(140));
+        assert_eq!(parse_alpha_from_title("STAGE CLEAR - 今日通关结算"), None);
     }
 
     #[test]

@@ -77,6 +77,30 @@ pub struct SummaryPayload {
     pub is_new_record: bool,
     pub achievements: Vec<SummaryBadge>,
     pub dashboard_href: String,
+    pub initial_alpha: u8,
+}
+
+pub const DEFAULT_SUMMARY_ALPHA: u8 = 228;
+
+pub fn summary_alpha_path() -> PathBuf {
+    focus_tracker::data_dir().join("focus-summary-alpha.txt")
+}
+
+pub fn load_summary_alpha() -> u8 {
+    std::fs::read_to_string(summary_alpha_path())
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .map(|a| a.clamp(140, 255))
+        .unwrap_or(DEFAULT_SUMMARY_ALPHA)
+}
+
+pub fn save_summary_alpha(alpha: u8) {
+    let clamped = alpha.clamp(140, 255);
+    let path = summary_alpha_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, clamped.to_string());
 }
 
 pub fn summary_html_path() -> PathBuf {
@@ -581,6 +605,7 @@ pub fn build_summary_payload(
         is_new_record,
         achievements,
         dashboard_href: "focus-dashboard.html".to_string(),
+        initial_alpha: load_summary_alpha(),
     }
 }
 

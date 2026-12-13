@@ -73,7 +73,7 @@
     z-index: 30;
   }
 
-  /* Unified borderless HUD slab aligned cleanly with the rounded SetWindowRgn edge */
+  /* Unified borderless HUD slab — razor-sharp uniform 1px frame on all 4 sides */
   .hud {
     position: relative;
     width: 100%;
@@ -83,9 +83,67 @@
     background:
       radial-gradient(520px 380px at 18% 46%, var(--accent-glow), transparent 68%),
       linear-gradient(155deg, #0c0f17 0%, #090b10 56%, #0b0e16 100%);
-    border: 1px solid var(--line-strong);
-    border-radius: 14px;
+    border: 1px solid rgba(243, 241, 234, 0.22);
+    border-radius: 0;
     overflow: hidden;
+  }
+  /* Crisp uniform tactical corner brackets (all 4 corners identical) */
+  .corner {
+    position: absolute;
+    width: 11px;
+    height: 11px;
+    pointer-events: none;
+    z-index: 25;
+  }
+  .corner.tl { top: 0; left: 0; border-top: 2px solid var(--accent); border-left: 2px solid var(--accent); }
+  .corner.tr { top: 0; right: 0; border-top: 2px solid var(--accent); border-right: 2px solid var(--accent); }
+  .corner.bl { bottom: 0; left: 0; border-bottom: 2px solid var(--accent); border-left: 2px solid var(--accent); }
+  .corner.br { bottom: 0; right: 0; border-bottom: 2px solid var(--accent); border-right: 2px solid var(--accent); }
+
+  .alpha-ctl {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 0 4px;
+    height: 28px;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: rgba(9, 11, 16, 0.55);
+    margin-right: 4px;
+  }
+  .alpha-lbl {
+    font-size: 11.5px;
+    color: var(--ash);
+    padding: 0 4px;
+  }
+  .alpha-val {
+    font-family: var(--font-display);
+    font-variant-numeric: tabular-nums;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--bone);
+    min-width: 34px;
+    text-align: center;
+  }
+  .alpha-step {
+    width: 22px;
+    height: 22px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--bone);
+    font-family: var(--font-display);
+    font-size: 14px;
+    font-weight: 700;
+    line-height: 1;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 120ms ease;
+  }
+  .alpha-step:hover {
+    background: rgba(243, 241, 234, 0.12);
   }
 
   /* Top slim rail */
@@ -696,6 +754,10 @@
 <body>
 <canvas id="fx-canvas"></canvas>
 <div class="hud">
+  <span class="corner tl" aria-hidden="true"></span>
+  <span class="corner tr" aria-hidden="true"></span>
+  <span class="corner bl" aria-hidden="true"></span>
+  <span class="corner br" aria-hidden="true"></span>
   <header class="rail-top">
     <div class="rail-meta">
       <span class="rail-title" id="rail-title">今日通关结算</span>
@@ -707,6 +769,12 @@
       <span class="rail-streak" id="streak-text"></span>
     </div>
     <div class="rail-controls">
+      <div class="alpha-ctl" title="实时调整窗口不透明度 (越高越实，越低越透)">
+        <span class="alpha-lbl">不透明</span>
+        <button class="alpha-step" id="btn-alpha-down" type="button" aria-label="更透明">−</button>
+        <span class="alpha-val" id="alpha-val">89%</span>
+        <button class="alpha-step" id="btn-alpha-up" type="button" aria-label="更清晰">+</button>
+      </div>
       <button class="icon-btn" id="btn-sound-top" type="button" title="播放过关音效">♪ 音效</button>
       <button class="icon-btn close-x" id="btn-close-top" type="button" aria-label="关闭窗口" title="关闭 (Esc)">×</button>
     </div>
@@ -1151,6 +1219,17 @@ function render() {
   }
 
   document.getElementById('btn-dashboard').href = DATA.dashboard_href || 'focus-dashboard.html';
+
+  let currentAlpha = Math.max(140, Math.min(255, Number(DATA.initial_alpha) || 228));
+  const syncAlpha = (nextAlpha) => {
+    currentAlpha = Math.max(140, Math.min(255, Math.round(nextAlpha)));
+    const pct = Math.round((currentAlpha / 255) * 100);
+    document.getElementById('alpha-val').textContent = `${pct}%`;
+    document.title = `STAGE CLEAR - 今日通关结算 [alpha=${currentAlpha}]`;
+  };
+  syncAlpha(currentAlpha);
+  document.getElementById('btn-alpha-down').addEventListener('click', () => syncAlpha(currentAlpha - 13));
+  document.getElementById('btn-alpha-up').addEventListener('click', () => syncAlpha(currentAlpha + 13));
 
   const closeAll = () => window.close();
   document.getElementById('btn-close').addEventListener('click', closeAll);
