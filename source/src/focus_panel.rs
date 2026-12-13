@@ -7,15 +7,19 @@ use std::sync::Mutex;
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_USE_IMMERSIVE_DARK_MODE,
+};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC,
-    DeleteObject, DrawTextW, Ellipse, EnumDisplayMonitors, FillRect, GetDC, GetMonitorInfoW,
-    GetTextExtentPoint32W, MonitorFromWindow, ReleaseDC, RoundRect, SelectObject, SetBkMode,
-    SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FIXED_PITCH, FW_BOLD, HBRUSH, HDC, HFONT,
-    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_TT_PRECIS, PS_SOLID, TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRoundRectRgn,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EnumDisplayMonitors, FillRect,
+    GetDC, GetMonitorInfoW, GetTextExtentPoint32W, MonitorFromWindow, ReleaseDC, RoundRect,
+    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER,
+    BLENDFUNCTION, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
+    FIXED_PITCH, FW_BOLD, HBRUSH, HDC, HFONT, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    OUT_TT_PRECIS, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
@@ -802,9 +806,11 @@ unsafe fn confirm_and_finish_session(hwnd: HWND) {
 
 const SUMMARY_TITLE_MARKER: &str = "STAGE CLEAR - 今日通关结算";
 const SUMMARY_POPUP_W: i32 = 960;
-const SUMMARY_POPUP_H: i32 = 860;
-// ~75% opaque / 25% see-through so underlying apps clearly show through while text stays crisp.
-const SUMMARY_POPUP_ALPHA: u8 = 192;
+const SUMMARY_POPUP_H: i32 = 760;
+// Chrome --app top titlebar is 31px at 96 DPI (measured); clip 33px to remove it cleanly.
+const CHROME_APP_TITLEBAR_DIP: i32 = 33;
+// ~76% opaque / 24% see-through so underlying apps clearly show through while text stays crisp.
+const SUMMARY_POPUP_ALPHA: u8 = 194;
 
 pub fn open_victory_popup_cli() {
     unsafe {
@@ -955,6 +961,33 @@ unsafe fn apply_translucent_hud_style(hwnd: HWND, x: i32, y: i32, w: i32, h: i32
         std::mem::size_of::<u32>() as u32,
     );
     let _ = SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+
+    // Clip off the browser app titlebar and invisible DWM shadow border so the popup
+    // floats as a pure borderless rounded HUD slab over underlying apps.
+    let mut win_rc = RECT::default();
+    if GetWindowRect(hwnd, &mut win_rc).is_ok() {
+        let mut frame_rc = win_rc;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut frame_rc as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        );
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let title_crop = sc_dpi(CHROME_APP_TITLEBAR_DIP, dpi);
+        let corner_diam = sc_dpi(28, dpi);
+        let r_left = (frame_rc.left - win_rc.left).max(0);
+        let r_top = (frame_rc.top - win_rc.top).max(0) + title_crop;
+        let r_right = (frame_rc.right - win_rc.left).min(win_rc.right - win_rc.left);
+        let r_bottom = (frame_rc.bottom - win_rc.top).min(win_rc.bottom - win_rc.top);
+        if r_right - r_left > 200 && r_bottom - r_top > 200 {
+            let rgn = CreateRoundRectRgn(r_left, r_top, r_right, r_bottom, corner_diam, corner_diam);
+            if !rgn.is_invalid() && SetWindowRgn(hwnd, rgn, BOOL(1)) == 0 {
+                let _ = DeleteObject(rgn);
+            }
+        }
+    }
+
     let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
     if (ex & WS_EX_LAYERED.0 as i32) == 0 {
         let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as i32);
