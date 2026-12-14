@@ -685,16 +685,19 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let _ = SetForegroundWindow(hwnd);
-    let cmd = TrackPopupMenu(
-        menu,
-        TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-        pt.x,
-        pt.y,
-        0,
-        hwnd,
-        None,
-    )
-    .0 as usize;
+    let cmd = {
+        let _modal = crate::window::enter_modal_ui_guard();
+        TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        )
+        .0 as usize
+    };
     let _ = DestroyMenu(menu);
 
     match cmd {
@@ -782,12 +785,15 @@ unsafe fn show_confirm_box_on_extended_monitor(title: &str, body: &str) -> bool 
 
     let w_title = native_interop::wide_str(title);
     let w_body = native_interop::wide_str(body);
-    let res = MessageBoxW(
-        HWND::default(),
-        PCWSTR::from_raw(w_body.as_ptr()),
-        PCWSTR::from_raw(w_title.as_ptr()),
-        MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
-    );
+    let res = {
+        let _modal = crate::window::enter_modal_ui_guard();
+        MessageBoxW(
+            HWND::default(),
+            PCWSTR::from_raw(w_body.as_ptr()),
+            PCWSTR::from_raw(w_title.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
 
     let leftover = CBT_MSG_HOOK.with(|c| c.replace(0));
     if leftover != 0 {

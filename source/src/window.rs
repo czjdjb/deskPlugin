@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -175,8 +175,84 @@ const WM_APP_UPDATE_CHECK_COMPLETE: u32 = WM_APP + 2;
 const TRAY_ICON_UPDATE_REPOSITION_SUPPRESS_MS: u64 = 750;
 
 /// How often the watchdog thread polls for an explorer.exe restart (which
-/// recreates the taskbar and wipes our tray-icon registration).
+/// recreates the taskbar and wipes our tray-icon registration) and checks the
+/// UI message loop heartbeat.
 const TASKBAR_WATCH_INTERVAL_SECS: u64 = 2;
+
+/// Number of consecutive watchdog polls without any UI heartbeat progress
+/// before declaring the UI thread wedged. At `TASKBAR_WATCH_INTERVAL_SECS` = 2s,
+/// 8 consecutive stale checks equals ~16s of awake time. Counting consecutive
+/// awake checks instead of comparing wall-clock timestamps guarantees that
+/// Modern Standby / hibernation wakes never false-trigger recovery.
+const UI_HEARTBEAT_STALE_LIMIT: u32 = 8;
+
+/// Monotonic counter bumped every second by the main UI 1s timer (`WM_TIMER` 7).
+static UI_HEARTBEAT: AtomicU64 = AtomicU64::new(0);
+
+/// Active nested modal UI depth (popup menus, confirmation dialogs, message
+/// boxes). While > 0, the watchdog suspends heartbeat staleness checks so
+/// waiting on user input never triggers a self-restart.
+static MODAL_UI_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+/// RAII guard marking that the UI thread is intentionally blocked inside a
+/// modal Win32 menu or dialog (`TrackPopupMenu`, `MessageBoxW`, etc.).
+pub(crate) struct ModalUiGuard;
+
+pub(crate) fn enter_modal_ui_guard() -> ModalUiGuard {
+    MODAL_UI_DEPTH.fetch_add(1, Ordering::AcqRel);
+    ModalUiGuard
+}
+
+impl Drop for ModalUiGuard {
+    fn drop(&mut self) {
+        MODAL_UI_DEPTH.fetch_sub(1, Ordering::AcqRel);
+        bump_ui_heartbeat();
+    }
+}
+
+fn bump_ui_heartbeat() {
+    UI_HEARTBEAT.fetch_add(1, Ordering::Relaxed);
+}
+
+fn is_modal_ui_active() -> bool {
+    MODAL_UI_DEPTH.load(Ordering::Acquire) > 0
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HeartbeatWatch {
+    last_seen: u64,
+    stale_ticks: u32,
+}
+
+impl HeartbeatWatch {
+    fn new(initial: u64) -> Self {
+        Self {
+            last_seen: initial,
+            stale_ticks: 0,
+        }
+    }
+
+    /// Observe the latest UI heartbeat counter on one awake watchdog tick.
+    /// Returns `true` only after `UI_HEARTBEAT_STALE_LIMIT` consecutive awake
+    /// ticks with zero heartbeat progress and no active modal UI.
+    fn observe(&mut self, current: u64, modal_active: bool) -> bool {
+        if modal_active {
+            self.last_seen = current;
+            self.stale_ticks = 0;
+            return false;
+        }
+        if current != self.last_seen {
+            self.last_seen = current;
+            self.stale_ticks = 0;
+            return false;
+        }
+        if current == 0 {
+            return false;
+        }
+        self.stale_ticks = self.stale_ticks.saturating_add(1);
+        self.stale_ticks >= UI_HEARTBEAT_STALE_LIMIT
+    }
+}
 
 static SUPPRESS_TRAY_REPOSITION_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -226,6 +302,9 @@ const ENV_LAST_RELAUNCH_UNIX: &str = "CODEX_USAGE_LAST_RELAUNCH_UNIX";
 /// via `ENV_RELAUNCH` so it waits for this instance's single-instance mutex to
 /// be released before taking over (see the guard in `run`).
 fn relaunch_self() {
+    // Persist the latest focus-time counters before exiting so self-healing
+    // restarts never lose tracked seconds.
+    crate::focus_tracker::flush_now();
     // The external supervisor owns restarts so it never loses track of a child.
     if std::env::var_os("CODEX_USAGE_SUPERVISED").is_some() {
         diagnose::log("watchdog: requesting supervised restart (exit 75)");
@@ -268,32 +347,51 @@ fn relaunch_self() {
     }
 }
 
-/// Detect explorer.exe restarts and recover from them.
+/// Detect explorer.exe restarts and wedged UI message loops and recover from them.
 ///
-/// Once explorer destroys the taskbar, our embedded child window is destroyed
-/// and the UI message loop is dead, so recovery cannot happen in-process. This
-/// dedicated thread (independent of the dead message loop) polls the taskbar
-/// handle and, when it changes, relaunches the widget as a fresh process.
+/// Runs on a dedicated thread completely independent of the UI message loop:
+/// 1. Lock-free heartbeat check: detects when the 1s UI timer stops firing for
+///    `UI_HEARTBEAT_STALE_LIMIT` consecutive awake polls (~16s) without any
+///    open modal dialog/menu (avoids false positives across sleep/hibernation).
+/// 2. Taskbar/widget handle check: detects when explorer.exe restarts and
+///    destroys our embedded child window.
 fn spawn_taskbar_watchdog() {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(TASKBAR_WATCH_INTERVAL_SECS));
-        let stored = {
-            let state = lock_state();
-            state
-                .as_ref()
-                .and_then(|s| s.taskbar_hwnd.map(|taskbar| (taskbar, s.hwnd.to_hwnd())))
-        };
-        // Only relevant once we have embedded into a taskbar at least once.
-        let Some((old, widget)) = stored else {
-            continue;
-        };
-        let taskbars = native_interop::find_taskbars();
-        if !taskbars.is_empty()
-            && (!unsafe { IsWindow(widget) }.as_bool()
-                || !taskbars.iter().any(|taskbar| taskbar.hwnd == old))
-        {
-            diagnose::log("watchdog: widget or taskbar disappeared; relaunching");
-            relaunch_self();
+    std::thread::spawn(move || {
+        let mut heartbeat_watch = HeartbeatWatch::new(UI_HEARTBEAT.load(Ordering::Relaxed));
+        loop {
+            std::thread::sleep(Duration::from_secs(TASKBAR_WATCH_INTERVAL_SECS));
+
+            // Check UI heartbeat first (lock-free, so it still detects deadlocks
+            // even if the UI thread is stuck while holding STATE).
+            let hb = UI_HEARTBEAT.load(Ordering::Relaxed);
+            let modal = is_modal_ui_active();
+            if heartbeat_watch.observe(hb, modal) {
+                diagnose::log(format!(
+                    "watchdog: UI heartbeat stalled at {hb} for {} consecutive polls (~{}s); relaunching",
+                    UI_HEARTBEAT_STALE_LIMIT,
+                    u64::from(UI_HEARTBEAT_STALE_LIMIT) * TASKBAR_WATCH_INTERVAL_SECS
+                ));
+                relaunch_self();
+            }
+
+            let stored = {
+                let state = lock_state();
+                state
+                    .as_ref()
+                    .and_then(|s| s.taskbar_hwnd.map(|taskbar| (taskbar, s.hwnd.to_hwnd())))
+            };
+            // Only relevant once we have embedded into a taskbar at least once.
+            let Some((old, widget)) = stored else {
+                continue;
+            };
+            let taskbars = native_interop::find_taskbars();
+            if !taskbars.is_empty()
+                && (!unsafe { IsWindow(widget) }.as_bool()
+                    || !taskbars.iter().any(|taskbar| taskbar.hwnd == old))
+            {
+                diagnose::log("watchdog: widget or taskbar disappeared; relaunching");
+                relaunch_self();
+            }
         }
     });
 }
@@ -1292,6 +1390,7 @@ fn set_window_title(hwnd: HWND, strings: Strings) {
 }
 
 fn show_info_message(hwnd: HWND, title: &str, message: &str) {
+    let _modal = enter_modal_ui_guard();
     unsafe {
         let title_wide = native_interop::wide_str(title);
         let message_wide = native_interop::wide_str(message);
@@ -1305,6 +1404,7 @@ fn show_info_message(hwnd: HWND, title: &str, message: &str) {
 }
 
 fn show_error_message(hwnd: HWND, title: &str, message: &str) {
+    let _modal = enter_modal_ui_guard();
     unsafe {
         let title_wide = native_interop::wide_str(title);
         let message_wide = native_interop::wide_str(message);
@@ -1318,6 +1418,7 @@ fn show_error_message(hwnd: HWND, title: &str, message: &str) {
 }
 
 fn show_update_prompt(hwnd: HWND, strings: Strings, release: &ReleaseDescriptor) -> bool {
+    let _modal = enter_modal_ui_guard();
     let message = strings
         .update_prompt_now
         .replace("{version}", &release.latest_version);
@@ -2219,6 +2320,7 @@ pub fn run() {
         SetTimer(hwnd, TIMER_MEMORY_ROUTES, 2 * 60 * 60 * 1_000, None);
         let disk_timer = SetTimer(hwnd, native_interop::TIMER_DISK_SPACE, crate::disk_space::REFRESH_MS, None);
         diagnose::log(format!("disk_timer id={} interval_ms={}", disk_timer, crate::disk_space::REFRESH_MS));
+        bump_ui_heartbeat();
         SetTimer(hwnd, 7, 1000, None);
 
         // Watch for explorer.exe restarts so we can re-embed and re-add the tray
@@ -3334,6 +3436,16 @@ unsafe extern "system" fn wnd_proc(
             if wparam.0 == PBT_APMRESUMEAUTOMATIC as usize
                 || wparam.0 == PBT_APMRESUMESUSPEND as usize =>
         {
+            diagnose::log(
+                "system resumed: re-attaching taskbar, re-arming 1s UI timer, and repainting",
+            );
+            bump_ui_heartbeat();
+            SetTimer(hwnd, 7, 1000, None);
+            refresh_dpi();
+            refresh_taskbar_selection(hwnd);
+            position_at_taskbar();
+            render_layered();
+            sync_focus_panel();
             recover_polling(hwnd, false);
             LRESULT(1)
         }
@@ -3361,6 +3473,7 @@ unsafe extern "system" fn wnd_proc(
             let timer_id = wparam.0;
             match timer_id {
                 7 => {
+                    bump_ui_heartbeat();
                     crate::network_speed::update();
                     update_quota_tooltips();
                     refresh_taskbar_selection(hwnd);
@@ -4616,7 +4729,10 @@ fn show_context_menu(hwnd: HWND) {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
+        {
+            let _modal = enter_modal_ui_guard();
+            let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
+        }
         let _ = DestroyMenu(menu);
     }
 }
@@ -5368,5 +5484,55 @@ mod tests {
         );
         assert_eq!(alerts.len(), 2);
         assert_eq!(notified.len(), 1);
+    }
+
+    #[test]
+    fn heartbeat_watch_triggers_only_after_consecutive_awake_stalls() {
+        let mut watch = HeartbeatWatch::new(1);
+        // Advancing heartbeats never trigger.
+        for beat in 2..=10 {
+            assert!(!watch.observe(beat, false));
+        }
+
+        // First (limit - 1) consecutive stale polls do NOT trigger (covers
+        // normal wake from sleep/hibernation where the first tick may see the
+        // pre-sleep counter before WM_TIMER resumes).
+        for _ in 0..(UI_HEARTBEAT_STALE_LIMIT - 1) {
+            assert!(!watch.observe(10, false));
+        }
+        // If heartbeat resumes just in time, stale counter resets to 0.
+        assert!(!watch.observe(11, false));
+        assert_eq!(watch.stale_ticks, 0);
+
+        // Truly wedged UI: reaches limit on the N-th consecutive stale poll.
+        for _ in 0..(UI_HEARTBEAT_STALE_LIMIT - 1) {
+            assert!(!watch.observe(11, false));
+        }
+        assert!(watch.observe(11, false));
+    }
+
+    #[test]
+    fn heartbeat_watch_exempts_modal_ui_and_startup_zero() {
+        let mut watch = HeartbeatWatch::new(0);
+        // Pre-startup zero counter never triggers.
+        for _ in 0..(UI_HEARTBEAT_STALE_LIMIT + 5) {
+            assert!(!watch.observe(0, false));
+        }
+
+        // Once running, an open confirmation dialog / popup menu resets the
+        // stale counter and never triggers self-restart.
+        assert!(!watch.observe(5, false));
+        for _ in 0..(UI_HEARTBEAT_STALE_LIMIT - 1) {
+            assert!(!watch.observe(5, false));
+        }
+        for _ in 0..(UI_HEARTBEAT_STALE_LIMIT + 5) {
+            assert!(!watch.observe(5, true));
+        }
+        assert_eq!(watch.stale_ticks, 0);
+        // After modal closes, requires a fresh full stall window before triggering.
+        for _ in 0..(UI_HEARTBEAT_STALE_LIMIT - 1) {
+            assert!(!watch.observe(5, false));
+        }
+        assert!(watch.observe(5, false));
     }
 }
